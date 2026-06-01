@@ -1,0 +1,89 @@
+// Why these models:
+//  - User: account + demo USDT balance
+//  - Round: per-symbol 30s window; carries entry/close price for settlement
+//  - Order: a BUY/SELL prediction placed during a Round, settled when round closes
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String   @id @default(uuid())
+  nickname  String
+  username  String   @unique
+  email     String   @unique
+  password  String
+  balance   Decimal  @default(10000) @db.Decimal(20, 8)
+  orders    Order[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// A round has two phases:
+//   BETTING (30s, buttons enabled) → entryPrice captured at phase transition
+//   RESULT  (30s, buttons disabled) → closePrice captured at round end, settled
+model Round {
+  id              String      @id @default(uuid())
+  symbol          String
+  bettingStartedAt DateTime
+  bettingEndsAt    DateTime
+  resultEndsAt     DateTime
+  entryPrice       Decimal?    @db.Decimal(20, 8)
+  closePrice       Decimal?    @db.Decimal(20, 8)
+  color            RoundColor?
+  status           RoundStatus @default(BETTING)
+  orders           Order[]
+  settledAt        DateTime?
+
+  @@index([symbol, bettingStartedAt])
+}
+
+enum RoundStatus {
+  BETTING
+  RESULT
+  SETTLED
+}
+
+enum RoundColor {
+  GREEN
+  RED
+  DOJI
+}
+
+model Order {
+  id          String      @id @default(uuid())
+  userId      String
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roundId     String
+  round       Round       @relation(fields: [roundId], references: [id])
+  symbol      String
+  side        OrderSide
+  amount      Decimal     @db.Decimal(20, 8)
+  // Entry price is the result-candle open, captured when betting ends.
+  // Null while the order is sitting in the BETTING phase waiting for it.
+  entryPrice  Decimal?    @db.Decimal(20, 8)
+  closePrice  Decimal?    @db.Decimal(20, 8)
+  payout      Decimal?    @db.Decimal(20, 8)
+  status      OrderStatus @default(PENDING)
+  createdAt   DateTime    @default(now())
+  settledAt   DateTime?
+
+  @@index([userId, createdAt])
+  @@index([roundId])
+}
+
+enum OrderSide {
+  BUY
+  SELL
+}
+
+enum OrderStatus {
+  PENDING
+  WON
+  LOST
+  DOJI
+}
