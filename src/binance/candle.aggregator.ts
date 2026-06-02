@@ -87,19 +87,43 @@ export class CandleAggregator implements OnModuleInit, OnModuleDestroy {
   }
 
   // Historical: fetch 1s klines from Binance and bucket them into 30s candles.
-  // limit is capped so we stay well under Binance's per-IP rate budget.
+  // Binance's klines endpoint caps at 1500 per call (= 25 min of 1s data =
+  // 50 30s candles). For more history we fire several batches in parallel,
+  // each anchored to a different endTime that walks back through the past.
+  // Capped at ~2 hours so we don't hammer Binance during page load.
   async getHistory(symbol: string, count = 60): Promise<Candle[]> {
     const SYM = symbol.toUpperCase();
-    const rawCount = Math.min(1500, Math.max(BUCKET_SEC, count * BUCKET_SEC));
-    const raw = await this.repo.getPublic<RawKline[]>('/api/v3/klines', {
-      symbol: SYM,
-      interval: '1s',
-      limit: rawCount,
-    });
-    if (raw.length === 0) return [];
+    const MAX_CANDLES = 240; // ~2 hours of 30s bars
+    const RAW_PER_BATCH = 1500;
+    const targetCandles = Math.max(BUCKET_SEC, Math.min(MAX_CANDLES, count));
+    const batchCount = Math.max(1, Math.ceil((targetCandles * BUCKET_SEC) / RAW_PER_BATCH));
+    const now = Date.now();
+
+    // Fire all batches at once; each covers a different time slice.
+    const requests = Array.from({ length: batchCount }, (_, i) =>
+      this.repo.getPublic<RawKline[]>('/api/v3/klines', {
+        symbol: SYM,
+        interval: '1s',
+        limit: RAW_PER_BATCH,
+        endTime: now - i * RAW_PER_BATCH * 1000,
+      }),
+    );
+
+    const batches = await Promise.all(requests);
+    const allRaw = batches.flat();
+    if (allRaw.length === 0) return [];
+
+    // Dedupe overlapping timestamps from adjacent batches.
+    const seen = new Set<number>();
+    const uniqueRaw: RawKline[] = [];
+    for (const r of allRaw) {
+      if (seen.has(r[0])) continue;
+      seen.add(r[0]);
+      uniqueRaw.push(r);
+    }
 
     const buckets = new Map<number, Candle>();
-    for (const r of raw) {
+    for (const r of uniqueRaw) {
       const openTime = this.bucketOpen(r[0]);
       const open = Number(r[1]);
       const high = Number(r[2]);
@@ -127,6 +151,6 @@ export class CandleAggregator implements OnModuleInit, OnModuleDestroy {
     const ordered = Array.from(buckets.values()).sort((a, b) => a.openTime - b.openTime);
     // Drop the in-progress bucket from history; the live stream provides it.
     const nowBucket = this.bucketOpen(Date.now());
-    return ordered.filter((c) => c.openTime < nowBucket).slice(-count);
+    return ordered.filter((c) => c.openTime < nowBucket).slice(-targetCandles);
   }
 }
