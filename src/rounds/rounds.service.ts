@@ -51,6 +51,11 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
   private readonly phaseDurationSec: number;
   private readonly payoutRate: number;
   private readonly priceListener: (tick: PriceTick) => void;
+  // Latest Binance tick we've seen, so we can derive "Binance now" rather than
+  // trust Date.now(). Critical when the host clock drifts from real wall-clock:
+  // the chart candles are bucketed by Binance time, so rounds must use the same
+  // clock or they'll be off by the drift amount.
+  private latestTickEpoch: { tickTime: number; receivedAt: number } | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -63,7 +68,16 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
     this.payoutRate = Number(config.get<number>('PAYOUT_RATE') ?? 0.95);
     this.priceListener = (tick: PriceTick) => {
       this.latestPrice.set(tick.symbol.toUpperCase(), tick.price);
+      this.latestTickEpoch = { tickTime: tick.timestamp, receivedAt: Date.now() };
     };
+  }
+
+  // Current Binance-time estimate. Extrapolates from the latest tick's
+  // timestamp + elapsed local time since it arrived. Falls back to Date.now()
+  // before the first tick is received.
+  private serverTime(): number {
+    if (!this.latestTickEpoch) return Date.now();
+    return this.latestTickEpoch.tickTime + (Date.now() - this.latestTickEpoch.receivedAt);
   }
 
   async onModuleInit(): Promise<void> {
@@ -86,10 +100,10 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
     this.events.off('price.*', this.priceListener);
   }
 
-  // Stamp serverNow at retrieval/emit so every wire payload reflects the
-  // moment the server sent it, regardless of when the round was created.
+  // Stamp serverNow at retrieval/emit using Binance-derived time so client
+  // skew correction aligns the sidebar with the chart candle boundary.
   private stamp(r: RoundSnapshot): RoundSnapshot {
-    return { ...r, serverNow: Date.now() };
+    return { ...r, serverNow: this.serverTime() };
   }
 
   getSnapshot(symbol: string): RoundSnapshot | undefined {
@@ -107,25 +121,25 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
     const round = this.current.get(symbol.toUpperCase());
     if (!round) return null;
     if (round.phase !== 'BETTING') return null;
-    const remaining = round.bettingEndsAt - Date.now();
+    const remaining = round.bettingEndsAt - this.serverTime();
     if (remaining <= 1000) return null;
     return round;
   }
 
   private async openRound(symbol: string): Promise<void> {
     const SYM = symbol.toUpperCase();
-    if (this.latestPrice.get(SYM) === undefined) {
-      // No price yet; retry shortly to avoid creating rounds with stale data.
+    if (this.latestPrice.get(SYM) === undefined || !this.latestTickEpoch) {
+      // No price/tick yet; retry shortly to avoid creating rounds with stale data
+      // or a wrong time anchor.
       this.timers.set(SYM, setTimeout(() => void this.openRound(symbol), 500));
       return;
     }
     // Align round boundaries to the same 30s wall-clock grid the chart's
-    // candles use (CandleAggregator buckets on :00 and :30). This way the
-    // sidebar countdown ends exactly when the chart's current candle closes.
-    // Tolerate setTimeout jitter: if we're within 1s of a boundary, snap to
-    // it rather than rounding up and waiting another full 30s.
+    // candles use (Binance-time, because the aggregator buckets by tick
+    // timestamp). Use serverTime() instead of Date.now() so this works even
+    // when the host clock drifts from Binance.
     const bucketMs = this.phaseDurationSec * 1000;
-    const nowMs = Date.now();
+    const nowMs = this.serverTime();
     let alignedStart = Math.floor(nowMs / bucketMs) * bucketMs;
     if (nowMs - alignedStart > 1000) alignedStart += bucketMs;
     const startDelay = alignedStart - nowMs;
@@ -155,14 +169,15 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
       resultEndsAt: resultEnds.getTime(),
       entryPrice: null,
       phaseDurationSeconds: this.phaseDurationSec,
-      serverNow: Date.now(),
+      serverNow: this.serverTime(),
     };
     this.current.set(SYM, snapshot);
     this.events.emit('round.betting', this.stamp(snapshot));
     this.logger.log(`Round BETTING ${SYM} id=${row.id}`);
 
-    // Schedule the transition for the exact boundary so drift can't accumulate.
-    const transitionDelay = Math.max(0, bettingEnds.getTime() - Date.now());
+    // Schedule the transition for the exact Binance-time boundary. Delay
+    // measured against serverTime() so it lands at the right wall-clock moment.
+    const transitionDelay = Math.max(0, bettingEnds.getTime() - this.serverTime());
     this.timers.set(
       SYM,
       setTimeout(() => void this.transitionToResult(symbol), transitionDelay),
@@ -193,7 +208,7 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
     this.events.emit('round.result', this.stamp(next));
     this.logger.log(`Round RESULT ${SYM} id=${open.id} entry=${entryPrice}`);
 
-    const settleDelay = Math.max(0, open.resultEndsAt - Date.now());
+    const settleDelay = Math.max(0, open.resultEndsAt - this.serverTime());
     this.timers.set(
       SYM,
       setTimeout(() => void this.settleAndStartNext(symbol), settleDelay),
@@ -258,7 +273,7 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
       bettingStartedAt: open.bettingStartedAt,
       bettingEndsAt: open.bettingEndsAt,
       resultEndsAt: open.resultEndsAt,
-      serverNow: Date.now(),
+      serverNow: this.serverTime(),
     };
     this.events.emit('round.settled', event);
     this.logger.log(
