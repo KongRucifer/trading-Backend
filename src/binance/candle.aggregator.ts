@@ -11,6 +11,7 @@ export interface Candle {
   high: number;
   low: number;
   close: number;
+  volume: number;
   isClosed: boolean;
 }
 
@@ -58,7 +59,9 @@ export class CandleAggregator implements OnModuleInit, OnModuleDestroy {
     const existing = this.current.get(SYM);
 
     if (existing && existing.openTime === openTime) {
-      // Same bucket → update high/low/close.
+      // Same bucket → update high/low/close. Volume isn't available from the
+      // @ticker stream; it's filled in by the historical aggregation from
+      // 1s klines, so the in-progress bar's volume stays at its last value.
       existing.high = Math.max(existing.high, tick.price);
       existing.low = Math.min(existing.low, tick.price);
       existing.close = tick.price;
@@ -80,6 +83,7 @@ export class CandleAggregator implements OnModuleInit, OnModuleDestroy {
       high: tick.price,
       low: tick.price,
       close: tick.price,
+      volume: 0, // filled when history rolls in, or stays 0 for the live in-progress bucket
       isClosed: false,
     };
     this.current.set(SYM, fresh);
@@ -129,6 +133,7 @@ export class CandleAggregator implements OnModuleInit, OnModuleDestroy {
       const high = Number(r[2]);
       const low = Number(r[3]);
       const close = Number(r[4]);
+      const volume = Number(r[5]); // Binance kline row index 5 = base-asset volume
       const existing = buckets.get(openTime);
       if (!existing) {
         buckets.set(openTime, {
@@ -139,12 +144,14 @@ export class CandleAggregator implements OnModuleInit, OnModuleDestroy {
           high,
           low,
           close,
+          volume,
           isClosed: true,
         });
       } else {
         existing.high = Math.max(existing.high, high);
         existing.low = Math.min(existing.low, low);
         existing.close = close;
+        existing.volume += volume;
       }
     }
 
