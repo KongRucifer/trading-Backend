@@ -72,6 +72,9 @@ export class OrdersService {
     this.logger.log(
       `Order ${result.order.id} placed user=${userId} ${symbol} ${side} $${amount}`,
     );
+    // Bump the round's BUY/SELL counter and broadcast — drives the live
+    // trader-sentiments bar on every connected client.
+    this.rounds.recordOrder(symbol, side);
     return {
       id: result.order.id,
       symbol: result.order.symbol,

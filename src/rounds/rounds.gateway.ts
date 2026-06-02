@@ -6,7 +6,7 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import { RoundsService } from './rounds.service';
-import type { RoundSettledEvent, RoundSnapshot } from './rounds.service';
+import type { RoundSentiment, RoundSettledEvent, RoundSnapshot } from './rounds.service';
 
 @WebSocketGateway({
   cors: { origin: process.env.FRONTEND_ORIGIN ?? 'http://localhost:3000', credentials: true },
@@ -20,6 +20,7 @@ export class RoundsGateway implements OnGatewayConnection {
   // can render timers and disable state before the next event fires.
   handleConnection(client: Socket): void {
     client.emit('round.snapshot', this.rounds.getAllSnapshots());
+    client.emit('round.sentiment.snapshot', this.rounds.getAllSentiments());
   }
 
   @OnEvent('round.betting')
@@ -35,5 +36,10 @@ export class RoundsGateway implements OnGatewayConnection {
   @OnEvent('round.settled')
   onSettled(payload: RoundSettledEvent): void {
     this.server.emit('round.settled', payload);
+  }
+
+  @OnEvent('round.sentiment')
+  onSentiment(payload: RoundSentiment): void {
+    this.server.emit('round.sentiment', payload);
   }
 }

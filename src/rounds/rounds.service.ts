@@ -25,6 +25,14 @@ export interface RoundSnapshot {
   serverNow: number;
 }
 
+export interface RoundSentiment {
+  symbol: string;
+  roundId: string;
+  buy: number;
+  sell: number;
+  serverNow: number;
+}
+
 export interface RoundSettledEvent {
   id: string;
   symbol: string;
@@ -56,6 +64,9 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
   // the chart candles are bucketed by Binance time, so rounds must use the same
   // clock or they'll be off by the drift amount.
   private latestTickEpoch: { tickTime: number; receivedAt: number } | null = null;
+  // Per-symbol BUY/SELL counters for the currently-open round. Cleared each
+  // time a fresh BETTING phase opens. Drives the trader-sentiments bar.
+  private readonly sentiments = new Map<string, { buy: number; sell: number }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -115,6 +126,38 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
     return Array.from(this.current.values()).map((r) => this.stamp(r));
   }
 
+  // Snapshot of every symbol's current sentiment counters — sent to fresh
+  // socket connections so the bar is populated immediately.
+  getAllSentiments(): RoundSentiment[] {
+    const now = this.serverTime();
+    const out: RoundSentiment[] = [];
+    for (const r of this.current.values()) {
+      const s = this.sentiments.get(r.symbol) ?? { buy: 0, sell: 0 };
+      out.push({ symbol: r.symbol, roundId: r.id, buy: s.buy, sell: s.sell, serverNow: now });
+    }
+    return out;
+  }
+
+  // Called by OrdersService right after an order is persisted. Increments
+  // the counter for the round's symbol and broadcasts the new ratio so all
+  // connected clients see the sentiment bar move in real time.
+  recordOrder(symbol: string, side: 'BUY' | 'SELL'): void {
+    const SYM = symbol.toUpperCase();
+    const round = this.current.get(SYM);
+    if (!round) return;
+    const curr = this.sentiments.get(SYM) ?? { buy: 0, sell: 0 };
+    if (side === 'BUY') curr.buy++;
+    else curr.sell++;
+    this.sentiments.set(SYM, curr);
+    this.events.emit('round.sentiment', {
+      symbol: SYM,
+      roundId: round.id,
+      buy: curr.buy,
+      sell: curr.sell,
+      serverNow: this.serverTime(),
+    } satisfies RoundSentiment);
+  }
+
   // Order placement guard: only accept while the round is in BETTING and at
   // least 1s remains, so we don't race the phase transition.
   acquireOpenRound(symbol: string): RoundSnapshot | null {
@@ -172,6 +215,16 @@ export class RoundsService implements OnModuleInit, OnModuleDestroy {
       serverNow: this.serverTime(),
     };
     this.current.set(SYM, snapshot);
+    // Fresh round → reset sentiment counters and broadcast the zeroed state
+    // so the sidebar bar resets to the neutral 0/0 split.
+    this.sentiments.set(SYM, { buy: 0, sell: 0 });
+    this.events.emit('round.sentiment', {
+      symbol: SYM,
+      roundId: row.id,
+      buy: 0,
+      sell: 0,
+      serverNow: this.serverTime(),
+    } satisfies RoundSentiment);
     this.events.emit('round.betting', this.stamp(snapshot));
     this.logger.log(`Round BETTING ${SYM} id=${row.id}`);
 
